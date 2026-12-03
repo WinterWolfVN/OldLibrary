@@ -16,7 +16,7 @@ import dalvik.system.BaseDexClassLoader;
 // Support Android 5-7.1
 public class InMemoryDexLoaderCore extends BaseDexClassLoader {
     private static final int MAP_ANONYMOUS = 0x20;
-    private static final FileDescriptor noFd = new FileDescriptor();
+    private static final FileDescriptor NO_FILE_DESCRIPTOR = new FileDescriptor();
 
     private Object mCookie;
     private long[] mInternalCookie;
@@ -32,60 +32,65 @@ public class InMemoryDexLoaderCore extends BaseDexClassLoader {
 
     static {
         try {
-            Class<?> vmrClass = Class.forName("dalvik.system.VMRuntime");
-            Object vmr = vmrClass.getDeclaredMethod("getRuntime").invoke(null);
-            pointerSize = (boolean) vmrClass.getDeclaredMethod("is64Bit").invoke(vmr) ? 8 : 4;
-            Class<?> dexClass = Class.forName("dalvik.system.DexFile");
-            Method def;
+            Class<?> vmRuntimeClass = Class.forName("dalvik.system.VMRuntime");
+            Object vmRuntime = vmRuntimeClass.getDeclaredMethod("getRuntime").invoke(null);
+            pointerSize = (boolean) vmRuntimeClass.getDeclaredMethod("is64Bit").invoke(vmRuntime) ? 8 : 4;    
+            Class<?> dexFileClass = Class.forName("dalvik.system.DexFile");
+            Method defineMethod;
             int mode;
             if (Build.VERSION.SDK_INT == 21) {
-                def = dexClass.getDeclaredMethod("defineClassNative", String.class, ClassLoader.class, long.class);
+                defineMethod = dexFileClass.getDeclaredMethod("defineClassNative", String.class, ClassLoader.class, long.class);
                 mode = 1;
             } else if (Build.VERSION.SDK_INT <= 23) {
-                def = dexClass.getDeclaredMethod("defineClassNative", String.class, ClassLoader.class, Object.class);
+                defineMethod = dexFileClass.getDeclaredMethod("defineClassNative", String.class, ClassLoader.class, Object.class);
                 mode = 2;
             } else {
-                def = dexClass.getDeclaredMethod("defineClassNative", String.class, ClassLoader.class, Object.class, dexClass);
+                defineMethod = dexFileClass.getDeclaredMethod("defineClassNative", String.class, ClassLoader.class, Object.class, dexFileClass);
                 mode = 3;
             }
-            def.setAccessible(true);
-            defineClassNativeMethod = def;
+            defineMethod.setAccessible(true);
+            defineClassNativeMethod = defineMethod;
             defineMode = mode;
-            Class<?> memClass = Class.forName("libcore.io.Memory");
-            peekByteArrayMethod = memClass.getDeclaredMethod("peekByteArray", long.class, byte[].class, int.class, int.class);
-            pokeByteArrayMethod = memClass.getDeclaredMethod("pokeByteArray", long.class, byte[].class, int.class, int.class);
+            
+            Class<?> memoryClass = Class.forName("libcore.io.Memory");
+            peekByteArrayMethod = memoryClass.getDeclaredMethod("peekByteArray", long.class, byte[].class, int.class, int.class);
+            pokeByteArrayMethod = memoryClass.getDeclaredMethod("pokeByteArray", long.class, byte[].class, int.class, int.class);
             Object pathList = getField(BaseDexClassLoader.class, InMemoryDexLoaderCore.class.getClassLoader(), "pathList");
             Object[] elements = (Object[]) getField(pathList.getClass(), pathList, "dexElements");
-            Object dex = null;
+            Object dexFile = null;
             for (Object element : elements) {
-                dex = getField(element.getClass(), element, "dexFile");
-                if (dex != null) break;
+                dexFile = getField(element.getClass(), element, "dexFile");
+                if (dexFile != null) break;
             }
-            Object rawCookie = getField(dex.getClass(), dex, "mCookie");
-            long tplPtr;
+ 
+            Object rawCookie = getField(dexFile.getClass(), dexFile, "mCookie");
+            long templateDexPointer;
             if (Build.VERSION.SDK_INT == 21) {
-                ByteBuffer tmp = ByteBuffer.wrap(templateBytes).order(ByteOrder.nativeOrder());
+                ByteBuffer temporaryBuffer = ByteBuffer.wrap(templateBytes).order(ByteOrder.nativeOrder());
                 peekByteArrayMethod.invoke(null, (Long) rawCookie, templateBytes, 0, pointerSize);
-                peekByteArrayMethod.invoke(null, getPtr(tmp, 0), templateBytes, 0, pointerSize);
-                tplPtr = getPtr(tmp, 0);
-            } else if (Build.VERSION.SDK_INT == 22) {
-                tplPtr = ((long[]) rawCookie)[0];
+                peekByteArrayMethod.invoke(null, getPointer(temporaryBuffer, 0), templateBytes, 0, pointerSize);
+                templateDexPointer = getPointer(temporaryBuffer, 0);
+            } else if (Build.VERSION.SDK_INT <= 23) {
+                templateDexPointer = ((long[]) rawCookie)[0];
             } else {
-                tplPtr = ((long[]) rawCookie)[1];
-            }
-            peekByteArrayMethod.invoke(null, tplPtr, templateBytes, 0, 160);
-            ByteBuffer tplBuf = ByteBuffer.wrap(templateBytes).order(ByteOrder.nativeOrder());
-            long tplBegin = getPtr(tplBuf, pointerSize);
-            int hdrOff = -1;
-            for (int off = 3 * pointerSize; off <= 152; off += pointerSize) {
-                if (getPtr(tplBuf, off) == tplBegin) {
-                    hdrOff = off;
+                templateDexPointer = ((long[]) rawCookie)[1];
+            }      
+            peekByteArrayMethod.invoke(null, templateDexPointer, templateBytes, 0, 160);
+            ByteBuffer templateBuffer = ByteBuffer.wrap(templateBytes).order(ByteOrder.nativeOrder());
+            long templateBegin = getPointer(templateBuffer, pointerSize);
+            
+            int locatedHeaderOffset = -1;
+            for (int offset = 3 * pointerSize; offset <= 152; offset += pointerSize) {
+                if (getPointer(templateBuffer, offset) == templateBegin) {
+                    locatedHeaderOffset = offset;
                     break;
                 }
             }
-            if (hdrOff == -1) throw new IllegalStateException("Cannot locate header_ offset");
-            headerOffset = hdrOff;
-            Arrays.fill(templateBytes, headerOffset - 2 * pointerSize, 256, (byte) 0);
+            if (locatedHeaderOffset == -1) {
+                throw new IllegalStateException("Cannot locate header_ offset");
+            }
+            headerOffset = locatedHeaderOffset;
+            Arrays.fill(templateBytes, headerOffset, 256, (byte) 0);
         } catch (Exception e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -98,42 +103,44 @@ public class InMemoryDexLoaderCore extends BaseDexClassLoader {
 
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
-        Class<?> c = defineClass(name, this, mCookie);
-        if (c == null) {
+        Class<?> clazz = defineClass(name, this, mCookie);
+        if (clazz == null) {
             throw new ClassNotFoundException("Didn't find class \"" + name + "\"");
         }
-        return c;
+        return clazz;
     }
 
-    private Object openInMemoryDexFiles(ByteBuffer[] buffers) {
+    private Object openInMemoryDexFiles(ByteBuffer[] dexBuffers) {
         try {
-            int count = buffers.length;
+            int count = dexBuffers.length;
             mInternalCookie = new long[count + 1];
             mMappedSizes = new long[count + 1];
-            long[] dexPtrs = new long[count];
+            long[] dexPointers = new long[count];
             for (int i = 0; i < count; i++) {
-                dexPtrs[i] = createCookieWithDirectBuffer(buffers[i], i);
+                dexPointers[i] = createCookieWithDirectBuffer(dexBuffers[i], i);
             }
+            
             if (Build.VERSION.SDK_INT == 21) {
-                int vecBytes = (3 + count) * pointerSize;
-                long vecPtr = mmapRam(vecBytes, count);
-                long arrStart = vecPtr + 3L * pointerSize;
-                long arrEnd = arrStart + (long) count * pointerSize;
-                byte[] vbBytes = new byte[vecBytes];
-                ByteBuffer vb = ByteBuffer.wrap(vbBytes).order(ByteOrder.nativeOrder());
-                putPtr(vb, 0, arrStart);
-                putPtr(vb, pointerSize, arrEnd);
-                putPtr(vb, 2 * pointerSize, arrEnd);
+                int vectorBytes = (3 + count) * pointerSize;
+                long vectorPointer = mmapRam(vectorBytes, count);
+                long arrayStart = vectorPointer + 3L * pointerSize;
+                long arrayEnd = arrayStart + (long) count * pointerSize;          
+                byte[] vectorBytesArray = new byte[vectorBytes];
+                ByteBuffer vectorBuffer = ByteBuffer.wrap(vectorBytesArray).order(ByteOrder.nativeOrder());
+                putPointer(vectorBuffer, 0, arrayStart);
+                putPointer(vectorBuffer, pointerSize, arrayEnd);
+                putPointer(vectorBuffer, 2 * pointerSize, arrayEnd);
+                
                 for (int i = 0; i < count; i++) {
-                    putPtr(vb, (3 + i) * pointerSize, dexPtrs[i]);
+                    putPointer(vectorBuffer, (3 + i) * pointerSize, dexPointers[i]);
                 }
-                pokeByteArrayMethod.invoke(null, vecPtr, vbBytes, 0, vecBytes);
-                return vecPtr;
-            } else if (Build.VERSION.SDK_INT == 22) {
-                return dexPtrs;
+                pokeByteArrayMethod.invoke(null, vectorPointer, vectorBytesArray, 0, vectorBytes);
+                return vectorPointer;
+            } else if (Build.VERSION.SDK_INT <= 23) {
+                return dexPointers;
             } else {
                 long[] cookie = new long[count + 1];
-                System.arraycopy(dexPtrs, 0, cookie, 1, count);
+                System.arraycopy(dexPointers, 0, cookie, 1, count);
                 return cookie;
             }
         } catch (Exception e) {
@@ -141,38 +148,44 @@ public class InMemoryDexLoaderCore extends BaseDexClassLoader {
         }
     }
 
-    private long createCookieWithDirectBuffer(ByteBuffer buffer, int slot) throws Exception {
-        ByteBuffer dup = buffer.duplicate();
-        int size = dup.remaining();
+    private long createCookieWithDirectBuffer(ByteBuffer dexBuffer, int slot) throws Exception {
+        ByteBuffer duplicate = dexBuffer.duplicate();
+        int size = duplicate.remaining();
         byte[] dexBytes = new byte[size];
-        dup.get(dexBytes);
-        ByteBuffer dex = ByteBuffer.wrap(dexBytes).order(ByteOrder.nativeOrder());
-        if (size < 112 || dex.getInt(0) != 0x0a786564) {
+        duplicate.get(dexBytes);
+        
+        ByteBuffer dexHeader = ByteBuffer.wrap(dexBytes).order(ByteOrder.LITTLE_ENDIAN);
+        if (size < 112 || dexHeader.getInt(0) != 0x0a786564) {
             throw new IllegalArgumentException("Invalid DEX magic");
         }
-        long structPtr = mmapRam(256 + size, slot);
-        long begin = structPtr + 256;
-        byte[] sBytes = templateBytes.clone();
-        ByteBuffer s = ByteBuffer.wrap(sBytes).order(ByteOrder.nativeOrder());
-        putPtr(s, pointerSize, begin);
-        putPtr(s, 2 * pointerSize, size);
-        s.putInt(headerOffset - 2 * pointerSize, dex.getInt(8));
-        putPtr(s, headerOffset, begin);
-        putPtr(s, headerOffset + 1 * pointerSize, begin + (dex.getInt(60) & 0xFFFFFFFFL));
-        putPtr(s, headerOffset + 2 * pointerSize, begin + (dex.getInt(68) & 0xFFFFFFFFL));
-        putPtr(s, headerOffset + 3 * pointerSize, begin + (dex.getInt(84) & 0xFFFFFFFFL));
-        putPtr(s, headerOffset + 4 * pointerSize, begin + (dex.getInt(92) & 0xFFFFFFFFL));
-        putPtr(s, headerOffset + 5 * pointerSize, begin + (dex.getInt(76) & 0xFFFFFFFFL));
-        putPtr(s, headerOffset + 6 * pointerSize, begin + (dex.getInt(100) & 0xFFFFFFFFL));
-        pokeByteArrayMethod.invoke(null, structPtr, sBytes, 0, 256);
+        
+        long structPointer = mmapRam(256 + size, slot);
+        long begin = structPointer + 256;
+        
+        byte[] structBytes = templateBytes.clone();
+        ByteBuffer structBuffer = ByteBuffer.wrap(structBytes).order(ByteOrder.nativeOrder());
+        
+        putPointer(structBuffer, pointerSize, begin);
+        putPointer(structBuffer, 2 * pointerSize, size);
+        structBuffer.putInt(headerOffset - pointerSize, dexHeader.getInt(8));
+        putPointer(structBuffer, headerOffset, begin);
+        putPointer(structBuffer, headerOffset + 1 * pointerSize, begin + (dexHeader.getInt(60) & 0xFFFFFFFFL));
+        putPointer(structBuffer, headerOffset + 2 * pointerSize, begin + (dexHeader.getInt(68) & 0xFFFFFFFFL));
+        putPointer(structBuffer, headerOffset + 3 * pointerSize, begin + (dexHeader.getInt(84) & 0xFFFFFFFFL));
+        putPointer(structBuffer, headerOffset + 4 * pointerSize, begin + (dexHeader.getInt(92) & 0xFFFFFFFFL));
+        putPointer(structBuffer, headerOffset + 5 * pointerSize, begin + (dexHeader.getInt(76) & 0xFFFFFFFFL));
+        putPointer(structBuffer, headerOffset + 6 * pointerSize, begin + (dexHeader.getInt(100) & 0xFFFFFFFFL));
+        
+        pokeByteArrayMethod.invoke(null, structPointer, structBytes, 0, 256);
         pokeByteArrayMethod.invoke(null, begin, dexBytes, 0, size);
-        return structPtr;
+        return structPointer;
     }
 
     private static Class<?> defineClass(String name, ClassLoader loader, Object cookie) throws ClassNotFoundException {
-        String slashName = name.replace('.', '/');
         try {
-            return (Class<?>) (defineMode == 3 ? defineClassNativeMethod.invoke(null, slashName, loader, cookie, null) : defineClassNativeMethod.invoke(null, slashName, loader, cookie));
+            return (Class<?>) (defineMode == 3 
+                    ? defineClassNativeMethod.invoke(null, name, loader, cookie, null) 
+                    : defineClassNativeMethod.invoke(null, name, loader, cookie));
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             if (cause instanceof Error) throw (Error) cause;
@@ -197,10 +210,10 @@ public class InMemoryDexLoaderCore extends BaseDexClassLoader {
     }
 
     private long mmapRam(long byteCount, int slot) throws Exception {
-        long addr = Os.mmap(0, byteCount, OsConstants.PROT_READ | OsConstants.PROT_WRITE, OsConstants.MAP_PRIVATE | MAP_ANONYMOUS, noFd, 0);
-        mInternalCookie[slot] = addr;
+        long address = Os.mmap(0, byteCount, OsConstants.PROT_READ | OsConstants.PROT_WRITE, OsConstants.MAP_PRIVATE | MAP_ANONYMOUS, NO_FILE_DESCRIPTOR, 0);
+        mInternalCookie[slot] = address;
         mMappedSizes[slot] = byteCount;
-        return addr;
+        return address;
     }
 
     @Override
@@ -213,17 +226,20 @@ public class InMemoryDexLoaderCore extends BaseDexClassLoader {
     }
 
     private static Object getField(Class<?> cls, Object obj, String name) throws Exception {
-        Field f = cls.getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(obj);
+        Field field = cls.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(obj);
     }
 
-    private static long getPtr(ByteBuffer buffer, int off) {
-        return pointerSize == 8 ? buffer.getLong(off) : (buffer.getInt(off) & 0xFFFFFFFFL);
+    private static long getPointer(ByteBuffer buffer, int offset) {
+        return pointerSize == 8 ? buffer.getLong(offset) : (buffer.getInt(offset) & 0xFFFFFFFFL);
     }
 
-    private static void putPtr(ByteBuffer buffer, int off, long val) {
-        if (pointerSize == 8) buffer.putLong(off, val);
-        else buffer.putInt(off, (int) val);
+    private static void putPointer(ByteBuffer buffer, int offset, long value) {
+        if (pointerSize == 8) {
+            buffer.putLong(offset, value);
+        } else {
+            buffer.putInt(offset, (int) value);
+        }
     }
 }
